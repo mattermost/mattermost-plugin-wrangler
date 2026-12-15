@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 
 	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/pkg/errors"
@@ -115,6 +116,8 @@ func (p *Plugin) runMoveThreadCommand(args []string, extra *model.CommandArgs) (
 		}
 	}
 
+	p.transferThreadFollowers(wpl.RootPost().Id, newRootPost.Id, targetChannel.Id)
+
 	// Cleanup is handled by simply deleting the root post. Any comments/replies
 	// are automatically marked as deleted for us.
 	appErr = p.API.DeletePost(wpl.RootPost().Id)
@@ -164,6 +167,33 @@ func (p *Plugin) runMoveThreadCommand(args []string, extra *model.CommandArgs) (
 	}
 
 	return getCommandResponse(model.CommandResponseTypeInChannel, msg), false, nil
+}
+
+func (p *Plugin) transferThreadFollowers(originalRootID, newRootID, targetChannelID string) {
+	major, minor, _ := model.SplitVersion(p.API.GetServerVersion())
+	if major < 12 || (major == 12 && minor < 2) {
+		return
+	}
+
+	followers, appErr := p.API.GetThreadFollowers(originalRootID)
+	if appErr != nil {
+		p.API.LogWarn("Unable to get followers of moved thread", "post_id", originalRootID, "err", appErr)
+		return
+	}
+
+	for _, userID := range followers {
+		if _, appErr = p.API.GetChannelMember(targetChannelID, userID); appErr != nil {
+			if appErr.StatusCode != http.StatusNotFound {
+				p.API.LogWarn("Unable to check moved thread follower's channel membership",
+					"channel_id", targetChannelID, "user_id", userID, "err", appErr)
+			}
+			continue
+		}
+
+		if appErr = p.API.SetThreadFollowing(userID, newRootID, true); appErr != nil {
+			p.API.LogWarn("Unable to transfer moved thread follower", "post_id", newRootID, "user_id", userID, "err", appErr)
+		}
+	}
 }
 
 func (p *Plugin) postMoveThreadBotDM(userID, newPostLink, executor string) error {
